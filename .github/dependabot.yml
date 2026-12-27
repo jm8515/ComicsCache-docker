@@ -1,0 +1,16 @@
+# Dependabot checks every Monday morning for newer base images and GitHub Actions. The Rust packages are
+# looked after in the main repository.
+version: 2
+updates:
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule: { interval: "weekly", day: "monday", time: "06:00", timezone: "America/Chicago" }
+    groups:
+      docker-minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule: { interval: "weekly", day: "monday", time: "06:00", timezone: "America/Chicago" }
+    groups:
+      actions-minor-and-patch:
+        update-types: ["minor", "patch"]
