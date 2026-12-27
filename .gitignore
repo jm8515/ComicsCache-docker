@@ -1,0 +1,7 @@
+# Your settings and data (see README.md)
+/.env
+/config/
+/comics/
+/manga/
+/downloads/
+/postgres/

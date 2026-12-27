@@ -1,0 +1,154 @@
+# Builds the server image from the main repository's source.
+#
+#   a pull request, or a push to main      -> builds it, starts it and checks it answers; publishes nothing
+#   git tag v0.2.0 && git push origin v0.2.0  -> builds the main repository's v0.2.0 for amd64 and arm64 and
+#                                             publishes ghcr.io/<owner>/comicscache:0.2.0 and :latest
+#
+# Publishing needs this repository to have Write access to the comicscache package (the package's page >
+# Package settings > Manage Actions access). See RELEASING.md.
+name: Image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+  # A version tag here builds the same tag of the main repository; anything else builds its main branch.
+  COMICSCACHE_REF: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'main' }}
+
+jobs:
+  # Each architecture is built on its own native runner (an arm64 Rust build under emulation takes hours), pushed
+  # by digest, then joined into one multi-arch tag below.
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the compose files
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          POSTGRES_PASSWORD=check docker compose -f compose.yaml -f compose.postgres.yaml config --quiet
+
+      - name: Names
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/comicscache" >> "$GITHUB_ENV"
+          echo "VERSION=${COMICSCACHE_REF#v}" >> "$GITHUB_ENV"
+          # Building an exact commit means a moved branch is never hidden by the build cache.
+          echo "COMMIT=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY_OWNER/ComicsCache.git" "$COMICSCACHE_REF" "$COMICSCACHE_REF^{}" | tail -1 | cut -f1)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: comicscache:test
+          build-args: |
+            COMICSCACHE_REF=${{ env.COMICSCACHE_REF }}
+            COMICSCACHE_COMMIT=${{ env.COMMIT }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: Start it and check it answers
+        run: |
+          # As the README says: the /config folder must belong to user 1000.
+          mkdir config && sudo chown 1000:1000 config
+          docker run -d --name test -p 8585:8585 -v "$PWD/config:/config" -e COMICSCACHE_ADMIN_PASSWORD=check-only comicscache:test
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8585/health && exit 0; sleep 1; done
+          docker logs test
+          exit 1
+
+      - uses: docker/login-action@v4
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish this architecture
+        id: push
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: |
+            COMICSCACHE_REF=${{ env.COMICSCACHE_REF }}
+            COMICSCACHE_COMMIT=${{ env.COMMIT }}
+          labels: |
+            org.opencontainers.image.title=ComicsCache
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+      - name: Keep the digest
+        if: env.PUBLISH == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          d="${{ steps.push.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${d#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        if: env.PUBLISH == 'true'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+
+  tag:
+    name: Publish the multi-arch tag
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Tag the version and latest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/comicscache"
+          version="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create -t "$image:$version" -t "$image:latest" $(printf "$image@sha256:%s " *)
+          docker buildx imagetools inspect "$image:$version"
